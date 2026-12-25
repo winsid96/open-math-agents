@@ -1,5 +1,10 @@
 import OMAStatements.S_srs_random_45
-import Mathlib
+import Mathlib.Order.WellFounded
+import Mathlib.Tactic.SplitIfs
+import Mathlib.Tactic.Tauto
+
+-- Credit: @xor2k (original proof and automaton), @winsid96 (shorter proof)
+-- Source: https://github.com/lefttosolve2/open-math-agents/pull/348285
 
 open OMA.S_srs_random_45
 
@@ -65,21 +70,19 @@ open scoped Classical
 -- Reading 0010 activates q5, and also q27 if reading 1111 would
 -- activate q5. Reading 1111 always leaves q27 inactive.
 -- The last letter breaks ties for the other two rules.
-noncomputable def digit (s : State) (a : Fin 2) : ℕ :=
-  (if s q5 then 0 else 2) + (if s q27 then 0 else 2) + (if a = 0 then 1 else 0)
+-- Bounded digits let the arithmetic solver compare complete blocks directly.
+noncomputable def digit (s : State) (a : Fin 2) : Fin 6 :=
+  ⟨(if s q5 then 0 else 2) + (if s q27 then 0 else 2) + (if a = 0 then 1 else 0),
+    by split_ifs <;> decide⟩
 
-theorem bound (s : State) (a : Fin 2) : digit s a < 6 := by
-  unfold digit
-  split_ifs <;> omega
-
-theorem weak {s t : State} (h : Sub s t) (a : Fin 2) : digit t a ≤ digit s a := by
+theorem weak {s t : State} (h : Sub s t) (a : Fin 2) : (digit t a).val ≤ (digit s a).val := by
   have h5 := h q5
   have h27 := h q27
-  unfold digit
+  simp only [digit]
   split_ifs <;> grind
 
 theorem strict (s : State) {l r : Word} (h : (l,r) ∈ rules) :
-    digit (run s r) (r.getLastD 0) < digit (run s l) (l.getLastD 0) := by
+    (digit (run s r) (r.getLastD 0)).val < (digit (run s l) (l.getLastD 0)).val := by
   simp [rules] at h
   rcases h with (⟨rfl,rfl⟩ | ⟨rfl,rfl⟩ | ⟨rfl,rfl⟩) <;>
     simp [digit, run, nextS, List.getLastD] <;> split_ifs <;> grind
@@ -87,7 +90,7 @@ theorem strict (s : State) {l r : Word} (h : (l,r) ∈ rules) :
 -- Store the digits in base six with the last letter most significant.
 noncomputable def weight (s : State) : Word → ℕ
   | [] => 0
-  | a :: w => digit (nextS s a) a + 6 * weight (nextS s a) w
+  | a :: w => (digit (nextS s a) a).val + 6 * weight (nextS s a) w
 
 theorem antitone {s t : State} (h : Sub s t) (v : Word) :
     weight t v ≤ weight s v := by
@@ -97,52 +100,26 @@ theorem antitone {s t : State} (h : Sub s t) (v : Word) :
     have g := mono h a
     exact Nat.add_le_add (weak g a) (Nat.mul_le_mul_left 6 (ih g))
 
-theorem append (s : State) (u v : Word) :
-    weight s (u ++ v) = weight s u + 6 ^ u.length * weight (run s u) v := by
-  induction u generalizing s with
-  | nil => simp [weight, run]
-  | cons a u ih =>
-    simp only [List.cons_append, weight, ih, List.length_cons, pow_succ, run, List.foldl_cons]
-    ring
-
-theorem leading (s : State) (w : Word) (h : w.length = 4) :
-    weight s w / 216 = digit (run s w) (w.getLastD 0) := by
-  rcases w with _ | ⟨a, _ | ⟨b, _ | ⟨c, _ | ⟨d, _ | ⟨e, w⟩⟩⟩⟩⟩ <;> simp at h
-  have ha := bound (nextS s a) a
-  have hb := bound (nextS (nextS s a) b) b
-  have hc := bound (nextS (nextS (nextS s a) b) c) c
-  simp [weight, run, List.getLastD]
-  omega
-
+-- A common prefix preserves strict decrease. Once it is peeled away,
+-- the fourth digit dominates the first three and the suffix cannot grow.
 theorem decrease (s : State) {x y : Word} (h : Step x y) :
     weight s y < weight s x := by
   obtain ⟨u, v, l, r, hr, rfl, rfl⟩ := h
-  have lens : l.length = 4 ∧ r.length = 4 := by
+  induction u generalizing s with
+  | cons a u ih =>
+    exact Nat.add_lt_add_left (Nat.mul_lt_mul_of_pos_left (ih (nextS s a)) (by decide)) _
+  | nil =>
+    have hd := strict s hr
+    have hv := antitone (grow s hr) v
     simp [rules] at hr
-    rcases hr with (⟨rfl,rfl⟩ | ⟨rfl,rfl⟩ | ⟨rfl,rfl⟩) <;> decide
-  rw [List.append_assoc, List.append_assoc, append s u, append s u]
-  apply Nat.add_lt_add_left
-  apply Nat.mul_lt_mul_of_pos_left _ (by positivity)
-  generalize run s u = t
-  have hs := strict t hr
-  rw [← leading t r lens.2, ← leading t l lens.1] at hs
-  have hv := antitone (grow t hr) v
-  rw [append t r, append t l, lens.1, lens.2]
-  omega
+    rcases hr with (⟨rfl,rfl⟩ | ⟨rfl,rfl⟩ | ⟨rfl,rfl⟩) <;>
+      simp [weight, run, List.getLastD] at hd hv ⊢ <;> omega
 
 end OMA_Helpers
 
 open OMA_Helpers
 
 theorem OMA.solution : type_of% @OMA.S_srs_random_45.main := by
-  rintro ⟨f, hf⟩
-  let m := fun n => weight (fun _ => False) (f n)
-  have dec (n : ℕ) : m (n+1) < m n := decrease _ (hf n)
-  have aux (n : ℕ) : m n + n ≤ m 0 := by
-    induction n with
-    | zero => simp
-    | succ n ih =>
-      have := dec n
-      omega
-  have := aux (m 0 + 1)
-  omega
+  rintro ⟨f, h⟩
+  exact (wellFounded_iff_isEmpty_descending_chain.mp Nat.lt_wfRel.wf).false
+    ⟨fun n => weight (fun _ => False) (f n), fun n => decrease _ (h n)⟩
